@@ -17,6 +17,8 @@ from urllib.parse import unquote, urldefrag, urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
+__version__ = "2.0.0"
+
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
@@ -128,15 +130,16 @@ def scrape_emails(start_url, domain=None, max_pages=100, delay=(1.0, 3.0), timeo
     return found
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Map the email addresses a website exposes. "
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="scrapme", description="Map the email addresses a website exposes. "
                                                  "Only crawl sites you are authorized to assess.")
+    parser.add_argument("--version", action="version", version=f"Email-Scrapper {__version__}")
     parser.add_argument("url", nargs="?", help="start URL, e.g. https://example.com (asked for if left out)")
     parser.add_argument("-d", "--domain", help="domain to stay on, subdomains included (default: the start URL's domain)")
     parser.add_argument("-m", "--max-pages", type=int, default=100, help="maximum pages to crawl (default 100)")
     parser.add_argument("--delay", default="1-3", help="random pause between requests in seconds, e.g. 1-3 or 0 (default 1-3)")
     parser.add_argument("-o", "--output", default="scraped_emails.txt", help="output file (default scraped_emails.txt)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     url = args.url or input("[+] Enter target URL to scan: ").strip()
     domain = args.domain
