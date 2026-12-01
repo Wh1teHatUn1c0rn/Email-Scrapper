@@ -1,94 +1,163 @@
+#!/usr/bin/env python3
+"""Email-Scrapper: an OSINT crawler that maps the email addresses a website exposes.
+
+It crawls one site breadth-first, reads plain-text addresses, mailto: links and
+Cloudflare-protected addresses, and records the page each address was found on.
+
+Only crawl sites you are authorized to assess, and respect their terms of use.
+"""
+import argparse
+import random
+import re
+import sys
+import time
+from collections import deque
+from urllib.parse import unquote, urldefrag, urljoin, urlparse
+
 import requests
 from bs4 import BeautifulSoup
-import urllib.parse
-from collections import deque
-import re
-import time
-import random
 
-# Rotating user agents to simulate real browsers
 USER_AGENTS = [
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.1.1 Safari/605.1.15',
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:89.0) Gecko/20100101 Firefox/89.0',
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
 ]
 
-
-# Function to get random user agent
-def get_random_user_agent():
-    return random.choice(USER_AGENTS)
-
-
-# Throttle requests by adding delay
-def throttle_request():
-    time.sleep(random.uniform(1, 3))
-
-
-# Function to check if a URL belongs to the same domain
-def is_valid_domain(url, base_domain):
-    return urllib.parse.urlparse(url).netloc.endswith(base_domain)
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}")
+# "logo@2x.png" looks like an address; real top-level domains are never file extensions
+FILE_SUFFIXES = {
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "avif", "ico", "bmp", "tif", "tiff",
+    "css", "js", "map", "json", "woff", "woff2", "ttf", "eot", "otf", "mp4", "webm", "mp3",
+}
+SKIP_LINK_SUFFIXES = (
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".pdf", ".zip", ".gz", ".rar",
+    ".7z", ".mp4", ".mp3", ".webm", ".avi", ".mov", ".exe", ".dmg", ".iso", ".woff", ".woff2",
+    ".ttf", ".css", ".js", ".xml", ".rss",
+)
 
 
-def scrape_emails(user_url, allowed_domain=None, max_count=100):
-    urls = deque([user_url])
-    scraped_urls = set()
-    emails = set()
-    count = 0
+def clean_email(raw):
+    email = unquote(raw).strip().strip(".").lower()
+    if not EMAIL_RE.fullmatch(email):
+        return None
+    if email.rsplit(".", 1)[-1] in FILE_SUFFIXES:
+        return None
+    return email
 
-    base_domain = urllib.parse.urlparse(user_url).netloc if allowed_domain is None else allowed_domain
+
+def decode_cloudflare(hex_string):
+    """Cloudflare email protection: first byte is the XOR key for the rest."""
+    try:
+        data = bytes.fromhex(hex_string)
+        return "".join(chr(b ^ data[0]) for b in data[1:])
+    except (ValueError, IndexError):
+        return None
+
+
+def in_scope(url, domain):
+    host = (urlparse(url).hostname or "").lower()
+    return host == domain or host.endswith("." + domain)
+
+
+def extract(page_url, html_text, is_html):
+    """Return (emails, links) found in one response."""
+    emails = {e for e in (clean_email(m) for m in EMAIL_RE.findall(html_text)) if e}
+    links = []
+    if not is_html:
+        return emails, links
+    soup = BeautifulSoup(html_text, "html.parser")
+    for tag in soup.find_all(attrs={"data-cfemail": True}):
+        decoded = decode_cloudflare(tag["data-cfemail"])
+        if decoded and clean_email(decoded):
+            emails.add(clean_email(decoded))
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if href.lower().startswith("mailto:"):
+            address = clean_email(href[7:].split("?", 1)[0])
+            if address:
+                emails.add(address)
+            continue
+        if "/cdn-cgi/l/email-protection#" in href:
+            decoded = decode_cloudflare(href.split("#", 1)[1])
+            if decoded and clean_email(decoded):
+                emails.add(clean_email(decoded))
+            continue
+        link = urldefrag(urljoin(page_url, href))[0]      # relative to THIS page, fragment removed
+        if urlparse(link).scheme in ("http", "https") and not urlparse(link).path.lower().endswith(SKIP_LINK_SUFFIXES):
+            links.append(link)
+    return emails, links
+
+
+def scrape_emails(start_url, domain=None, max_pages=100, delay=(1.0, 3.0), timeout=10):
+    domain = (domain or urlparse(start_url).hostname or "").lower()
+    if domain.startswith("www."):
+        domain = domain[4:]
+    queue, seen = deque([urldefrag(start_url)[0]]), {urldefrag(start_url)[0]}
+    found = {}          # email -> first page it was seen on
+    pages = 0
+    session = requests.Session()
 
     try:
-        while len(urls):
-            count += 1
-            if count > max_count:
-                print(f"[+] Reached the maximum count of {max_count}. Stopping.")
-                break
-
-            url = urls.popleft()
-            scraped_urls.add(url)
-            parts = urllib.parse.urlsplit(url)
-            base_url = f"{parts.scheme}://{parts.netloc}"
-            path = url[:url.rfind('/') + 1] if '/' in parts.path else url
-
-            print(f'[{count}] Processing {url}')
-
-            headers = {'User-Agent': get_random_user_agent()}
+        while queue and pages < max_pages:
+            url = queue.popleft()
+            pages += 1
+            print(f"[{pages}] {url}")
             try:
-                response = requests.get(url, headers=headers, timeout=10)
-            except (
-            requests.exceptions.MissingSchema, requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                resp = session.get(url, headers={"User-Agent": random.choice(USER_AGENTS)}, timeout=timeout)
+            except requests.RequestException as e:
+                print(f"    [!] {e.__class__.__name__}")
                 continue
-
-            # Extract emails from the response
-            new_emails = set(re.findall(r"[a-z0-9\.\-+_]+@[a-z0-9\.\-+_]+\.[a-z]+", response.text, re.I))
-            emails.update(new_emails)
-
-            # Parse HTML and extract links
-            soup = BeautifulSoup(response.text, "lxml")
-            for anchor in soup.find_all("a"):
-                link = anchor.get('href', '')
-                link = urllib.parse.urljoin(base_url, link)
-
-                # Only queue links from the allowed domain
-                if link not in urls and link not in scraped_urls and is_valid_domain(link, base_domain):
-                    urls.append(link)
-
-            throttle_request()
-
+            ctype = resp.headers.get("Content-Type", "")
+            if not ("html" in ctype or ctype.startswith("text/")):
+                continue
+            emails, links = extract(resp.url, resp.text, "html" in ctype)
+            for email in sorted(emails):
+                if email not in found:
+                    found[email] = resp.url
+                    print(f"    [+] {email}")
+            for link in links:
+                if link not in seen and in_scope(link, domain):
+                    seen.add(link)
+                    queue.append(link)
+            if queue and delay[1] > 0:
+                time.sleep(random.uniform(*delay))
     except KeyboardInterrupt:
-        print('[-] Interrupted by user, closing.')
+        print("[-] Interrupted, saving what was found so far.")
 
-    # Save emails to a file or print them
-    if emails:
-        with open('scraped_emails.txt', 'w') as f:
-            for mail in emails:
-                f.write(mail + '\n')
-                print(mail)
-    else:
+    print(f"[*] {pages} page(s) crawled, {len(found)} address(es) found.")
+    return found
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Map the email addresses a website exposes. "
+                                                 "Only crawl sites you are authorized to assess.")
+    parser.add_argument("url", nargs="?", help="start URL, e.g. https://example.com (asked for if left out)")
+    parser.add_argument("-d", "--domain", help="domain to stay on, subdomains included (default: the start URL's domain)")
+    parser.add_argument("-m", "--max-pages", type=int, default=100, help="maximum pages to crawl (default 100)")
+    parser.add_argument("--delay", default="1-3", help="random pause between requests in seconds, e.g. 1-3 or 0 (default 1-3)")
+    parser.add_argument("-o", "--output", default="scraped_emails.txt", help="output file (default scraped_emails.txt)")
+    args = parser.parse_args()
+
+    url = args.url or input("[+] Enter target URL to scan: ").strip()
+    domain = args.domain
+    if not args.url and not domain:
+        domain = input("[+] Enter domain to restrict crawling (optional): ").strip() or None
+    if not urlparse(url).scheme:
+        url = "https://" + url
+    lo, _, hi = args.delay.partition("-")
+    delay = (float(lo), float(hi or lo))
+
+    found = scrape_emails(url, domain, args.max_pages, delay)
+    if not found:
         print("[-] No emails found.")
+        return 1
+    with open(args.output, "w", encoding="utf-8") as fh:
+        fh.write("email,found_on\n")
+        for email in sorted(found):
+            fh.write(f"{email},{found[email]}\n")
+    print(f"[*] Saved to {args.output}")
+    return 0
 
 
 if __name__ == "__main__":
-    user_url = str(input('[+] Enter Target URL To Scan: '))
-    allowed_domain = input('[+] Enter domain to restrict crawling (optional): ').strip() or None
-    scrape_emails(user_url, allowed_domain)
+    sys.exit(main())
