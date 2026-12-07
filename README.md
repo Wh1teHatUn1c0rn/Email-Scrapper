@@ -10,6 +10,12 @@ Only crawl sites you are authorized to assess, and respect their terms of use.
 
 ![Email-Scrapper crawling a test site: five addresses found across three pages, including two Cloudflare-protected ones](docs/demo.svg)
 
+## Architecture
+
+![Email-Scrapper architecture: in-scope breadth-first crawl, address extraction, filtering and CSV output](docs/architecture.drawio.svg)
+
+The SVG carries its draw.io source, so it opens for editing in [draw.io](https://app.diagrams.net).
+
 ## What it does
 
 Finds plain-text addresses, `mailto:` links, and Cloudflare-protected addresses (`data-cfemail` and
